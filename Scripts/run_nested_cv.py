@@ -21,9 +21,10 @@ from torch.utils.data import DataLoader
 
 import run_loss_ablation as base
 import sbf_utils as sbf
+import target_utils as targets
 
 
-def load_training_only(root, target_train):
+def load_training_only(root, target_train, columns="0", names=None):
     x_train, artifacts = [], []
     for modality in range(5):
         coeff_path = root / "coefficient_diagnostics" / f"modality_{modality}_raw_coefficients.npz"
@@ -50,11 +51,10 @@ def load_training_only(root, target_train):
             "normalization_sha256": base.sha256(norm_path),
             "active_directions": int(active.sum()),
         })
-    target_values = np.genfromtxt(target_train, delimiter=",", dtype=np.float64)
-    target = np.atleast_2d(target_values)[:, [0]].astype(np.float32)
-    if target.shape != (192, 1) or not np.isfinite(target).all():
-        raise ValueError(f"Invalid training target shape/content: {target.shape}")
+    target, spec = targets.read_targets(
+        target_train, 192, columns, names, require_variation=True)
     provenance = {
+        "target_schema": spec,
         "source_root": str(root),
         "target_train": str(target_train),
         "target_train_sha256": base.sha256(target_train),
@@ -65,7 +65,7 @@ def load_training_only(root, target_train):
     return x_train, target, provenance
 
 
-def load_external_validation_after_selection(root, target_validation):
+def load_external_validation_after_selection(root, target_validation, spec=None):
     x_validation = []
     for modality in range(5):
         coeff_path = root / "coefficient_diagnostics" / f"modality_{modality}_raw_coefficients.npz"
@@ -84,10 +84,8 @@ def load_external_validation_after_selection(root, target_validation):
         if not np.isfinite(standardized).all():
             raise ValueError(f"Nonfinite validation coefficients for modality {modality}")
         x_validation.append(standardized.astype(np.float32))
-    target_values = np.genfromtxt(target_validation, delimiter=",", dtype=np.float64)
-    target = np.atleast_2d(target_values)[:, [0]].astype(np.float32)
-    if target.shape != (41, 1) or not np.isfinite(target).all():
-        raise ValueError(f"Invalid validation target shape/content: {target.shape}")
+    target, _ = targets.read_targets(
+        target_validation, 41, expected=spec, require_variation=True)
     return x_validation, target, {
         "target_validation": str(target_validation),
         "target_validation_sha256": base.sha256(target_validation),
@@ -107,7 +105,7 @@ def reconstruction_r2(original, reconstructed):
     return result
 
 
-def evaluate(model, x, y_z, y_mean, y_sd, device):
+def evaluate(model, x, y_z, y_mean, y_sd, device, names=None):
     model.eval()
     tensors = [torch.as_tensor(a, dtype=torch.float32, device=device) for a in x]
     with torch.no_grad():
@@ -115,7 +113,7 @@ def evaluate(model, x, y_z, y_mean, y_sd, device):
     prediction = prediction_z.cpu().numpy() * y_sd + y_mean
     target = y_z * y_sd + y_mean
     return {
-        "prediction": base.prediction_metrics(target, prediction),
+        "prediction": base.prediction_metrics(target, prediction, names),
         "reconstruction_r2": reconstruction_r2(
             x, [item.cpu().numpy() for item in recon]),
         "latent": latent.cpu().numpy(),
@@ -142,7 +140,11 @@ def spatial_collinearity(model):
 
 def make_rank_balanced_folds(target, nfold, seed):
     """Distribute neighboring target ranks across folds reproducibly."""
-    target = np.asarray(target).ravel()
+    target = np.asarray(target)
+    if target.ndim == 2 and target.shape[1] > 1:
+        from scipy.stats import rankdata
+        target = rankdata(target, axis=0).mean(axis=1)
+    target = target.ravel()
     order = np.argsort(target, kind="stable")
     rng = np.random.default_rng(seed + 41000)
     assignment = np.empty(target.size, dtype=int)
@@ -160,10 +162,11 @@ def make_rank_balanced_folds(target, nfold, seed):
 
 def build_model(x, y_z, seed, dropout, device):
     base.set_seed(seed)
+    y_z = sbf._as_2d_targets(y_z)
     init_spatial, init_weight, init_bias, _, diagnostics = (
         sbf.Initialize_SuperBigFLICA(x, y_z, 50))
     model = sbf.SupervisedFLICAmodel(
-        [a.shape[1] for a in x], 50, 1, dropout=dropout, device=device,
+        [a.shape[1] for a in x], 50, y_z.shape[1], dropout=dropout, device=device,
         init_spatial_loading=init_spatial,
         init_weight_pred=init_weight,
         init_bais_pred=init_bias).to(device)
@@ -180,7 +183,7 @@ def fit_history(x_train, y_train, x_eval, y_eval, seed, args, keep_final):
     model, initialization = build_model(
         x_train, y_train_z, seed, args.dropout, device)
     loss_fun = sbf.loss_SuperBigFLICA_regression(
-        1, len(x_train), len(y_train), device=device,
+        y_train.shape[1], len(x_train), len(y_train), device=device,
         auto_weight=[0, 0, 0, 0], lambdas=[1, 1, 1, 1]).to(device)
     optimizer = torch.optim.RMSprop(model.parameters(), lr=args.lr, momentum=0.9)
     generator = torch.Generator().manual_seed(seed + 900)
@@ -190,6 +193,8 @@ def fit_history(x_train, y_train, x_eval, y_eval, seed, args, keep_final):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=(args.epochs + 1) * len(loader))
 
+    names = getattr(args, "names", [f"target_{j}" for j in range(y_train.shape[1])])
+    low, high = targets.bounds(y_train, y_sd)
     history = []
     for epoch in range(args.epochs + 1):
         torch.manual_seed(seed + epoch)
@@ -206,12 +211,21 @@ def fit_history(x_train, y_train, x_eval, y_eval, seed, args, keep_final):
             optimizer.step()
             scheduler.step()
             losses_sum += np.asarray([float(x.detach().cpu()) for x in losses])
-        training = evaluate(model, x_train, y_train_z, y_mean, y_sd, device)
-        evaluation = evaluate(model, x_eval, y_eval_z, y_mean, y_sd, device)
+        training = evaluate(model, x_train, y_train_z, y_mean, y_sd, device, names)
+        evaluation = evaluate(model, x_eval, y_eval_z, y_mean, y_sd, device, names)
         spatial = spatial_collinearity(model)
         pred = evaluation["prediction"]
         recon_mean = float(np.mean(evaluation["reconstruction_r2"]))
         p95_max = max(item["p95_abs_r"] for item in spatial)
+        if len(names) > 1:
+            gate, checks, score = targets.select_targets(
+                training["prediction"], pred, evaluation["predicted_values"], low, high, names)
+            history.append({
+                "epoch": epoch, "gate": gate, "score": score,
+                "eval_reconstruction_r2_mean": recon_mean, "map_p95_abs_r_max": p95_max,
+                "targets": targets.epoch_rows(epoch, names, training["prediction"], pred, checks),
+            })
+            continue
         finite = all(math.isfinite(float(pred[k])) for k in (
             "r", "r2_conventional", "rmse", "prediction_sd_ratio",
             "calibration_slope_y_on_prediction"))
@@ -250,13 +264,20 @@ def select_epoch(fold_histories):
             "mean_score": float(np.mean(scores)),
             "score_se": float(np.std(scores, ddof=1) / np.sqrt(len(scores))),
             "gate_fraction": float(np.mean([row["gate"] for row in rows])),
-            "mean_inner_r": float(np.mean([row["eval_r"] for row in rows])),
-            "mean_inner_r2": float(np.mean([row["eval_r2"] for row in rows])),
+            **({"mean_inner_r": float(np.mean([row["eval_r"] for row in rows])),
+                "mean_inner_r2": float(np.mean([row["eval_r2"] for row in rows]))}
+               if "targets" not in rows[0] else {}),
             "mean_inner_reconstruction_r2": float(np.mean(
                 [row["eval_reconstruction_r2_mean"] for row in rows])),
             "mean_map_p95_abs_r_max": float(np.mean(
                 [row["map_p95_abs_r_max"] for row in rows])),
         })
+    if "targets" in rows[0]:
+        eligible = [r for r in aggregate if r["gate_fraction"] == 1.0]
+        if not eligible:
+            raise RuntimeError("No eligible multi-target epoch in all inner folds")
+        best = max(eligible, key=lambda r: r["mean_score"])
+        return aggregate, best, best
     eligible = [row for row in aggregate if row["gate_fraction"] >= 2 / 3]
     if not eligible:
         raise RuntimeError("No epoch passed the pre-specified inner-CV gate")
@@ -268,6 +289,10 @@ def select_epoch(fold_histories):
 
 
 def write_csv(path, rows):
+    if "targets" in rows[0]:
+        details = [entry for row in rows for entry in row["targets"]]
+        write_csv(path.with_suffix(".targets.csv"), details)
+        rows = [{k: v for k, v in row.items() if k != "targets"} for row in rows]
     with path.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -281,14 +306,19 @@ def run(args):
     output.mkdir(parents=True)
     source_root = Path(args.adni_root)
     x_all, y_all, provenance = load_training_only(
-        source_root, Path(args.target_train))
+        source_root, Path(args.target_train), args.target_columns, args.target_names)
+    spec = provenance["target_schema"]
+    args.names = spec["names"]
+    multi = len(args.names) > 1
     assignment, folds = make_rank_balanced_folds(y_all, args.folds, args.seed)
     config = {
         "status": "running",
         "round": args.round,
         "seed": args.seed,
         "method": "fixed uncertainty + equal loss weights + exact released mMIGP",
-        "inner_cv": "three rank-balanced folds; one-standard-error epoch rule",
+        "target_schema": spec,
+        "inner_cv": ("mean-rank folds, all folds eligible, maximum mean R2" if multi
+                     else "three rank-balanced folds; one-standard-error epoch rule"),
         "conditional_on_saved_full_training_dictionary": True,
         "dictionary_learning_rerun": False,
         "external_validation_used_for_epoch_selection": False,
@@ -303,8 +333,8 @@ def run(args):
         "fold_assignment": assignment.tolist(),
         "fold_target_summaries": [
             {"fold": fold, "n": int(np.sum(assignment == fold)),
-             "mean": float(np.mean(y_all[assignment == fold])),
-             "sd": float(np.std(y_all[assignment == fold]))}
+             "mean": np.mean(y_all[assignment == fold], axis=0 if multi else None).tolist(),
+             "sd": np.std(y_all[assignment == fold], axis=0 if multi else None).tolist()}
             for fold in range(args.folds)],
         "data_provenance": provenance,
         "slurm": {key: os.environ.get(key) for key in (
@@ -332,7 +362,7 @@ def run(args):
     # and target file are accessed.
     x_external, y_external, external_provenance = (
         load_external_validation_after_selection(
-            source_root, Path(args.target_validation)))
+            source_root, Path(args.target_validation), spec))
     config["external_validation_provenance"] = external_provenance
     config["external_validation_loaded_after_epoch_selection"] = True
     original_epochs = args.epochs
@@ -351,13 +381,14 @@ def run(args):
     y_all_z = ((y_all - y_mean) / y_sd).astype(np.float32)
     y_external_z = ((y_external - y_mean) / y_sd).astype(np.float32)
     train_eval = evaluate(final_model, x_all, y_all_z, y_mean, y_sd,
-                          torch.device(args.device))
+                          torch.device(args.device), args.names)
     external_eval = evaluate(final_model, x_external, y_external_z, y_mean,
-                             y_sd, torch.device(args.device))
+                             y_sd, torch.device(args.device), args.names)
     spatial = spatial_collinearity(final_model)
     torch.save(final_model.state_dict(), output / "nested_selected_model_state.pth")
     np.savez_compressed(
         output / "nested_selected_results.npz",
+        target_names=args.names, target_columns=spec["columns"],
         latent_train=train_eval["latent"],
         latent_validation=external_eval["latent"],
         prediction_train=train_eval["predicted_values"],
@@ -371,7 +402,8 @@ def run(args):
         "round": args.round,
         "seed": args.seed,
         "inner_cv_best_epoch": best,
-        "inner_cv_selected_epoch_one_se": selected,
+        "inner_cv_selected_epoch" if multi else "inner_cv_selected_epoch_one_se": selected,
+        "target_schema": spec,
         "selected_epoch": selected_epoch,
         "training_prediction": train_eval["prediction"],
         "external_validation_prediction_single_evaluation": external_eval["prediction"],
@@ -384,7 +416,8 @@ def run(args):
         "external_validation_used_for_epoch_selection": False,
         "held_out_test_evaluated": False,
     }
-    base.json_write(output / "results.json", result)
+    base.json_write(output / "results.json", targets.json_metrics(result) if multi else result)
+    config["target_normalization"] = targets.normalization(y_mean, y_sd)
     config["status"] = "success"
     config["selected_epoch"] = selected_epoch
     base.json_write(output / "configuration.json", config)
@@ -397,6 +430,7 @@ def main():
     parser.add_argument("--round", type=int, required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--adni-root", required=True)
+    targets.add_arguments(parser)
     parser.add_argument("--target-train", required=True)
     parser.add_argument("--target-validation", required=True)
     parser.add_argument("--seed", type=int, required=True)

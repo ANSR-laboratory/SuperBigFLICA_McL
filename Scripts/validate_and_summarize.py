@@ -12,6 +12,8 @@ import sys
 import nibabel as nib
 import numpy as np
 
+import target_utils as targets
+
 
 ROUNDS = list(range(1, 11))
 SEEDS = [555, 666, 777, 888, 999, 1111, 2222, 3333, 4444, 5555]
@@ -48,12 +50,59 @@ def as_bool(text: str) -> bool:
     raise ValueError(f"Not a serialized Boolean: {text!r}")
 
 
-def validate_history(path: Path, selected_epoch: int) -> dict:
+def validate_multi_history(rows, path, selected_epoch, spec, limits):
+    """Reconstruct eligibility and the winning epoch from the long table."""
+    with path.with_name("target_epoch_metrics.csv").open(newline="") as stream:
+        details = list(csv.DictReader(stream))
+    names = spec["names"]
+    width = len(names)
+    if len(details) != len(rows) * width:
+        raise RuntimeError("Incomplete per-target history")
+    eligible = []
+    for epoch, row in enumerate(rows):
+        group = details[epoch * width:(epoch + 1) * width]
+        if [(int(d["epoch"]), d["target"]) for d in group] != [(epoch, n) for n in names]:
+            raise RuntimeError("Per-target history order mismatch")
+        safe, passes, scores = True, [], []
+        for i, d in enumerate(group):
+            r2 = float(d["validation_r2_conventional"])
+            scores.append(r2)
+            in_range = (int(d["validation_n"]) == 41 and
+                        limits["allowed_min"][i] <= float(d["validation_prediction_min"])
+                        <= float(d["validation_prediction_max"]) <= limits["allowed_max"][i])
+            safe = safe and in_range and math.isfinite(r2)
+            passed = bool(in_range and r2 > 0 and float(d["train_r2_conventional"]) > 0
+                          and float(d["validation_r"]) > 0
+                          and 0.25 <= float(d["validation_prediction_sd_ratio"]) <= 2
+                          and 0.25 <= float(d["validation_calibration_slope_y_on_prediction"]) <= 2)
+            if passed != as_bool(d["target_gate_pass"]):
+                raise RuntimeError("Target gate mismatch")
+            passes.append(passed)
+        gate = bool(safe and any(passes))
+        score = float(np.mean(scores))
+        if (gate != as_bool(row["selection_gate_pass"]) or
+                sum(passes) != int(row["n_targets_passing"]) or
+                not np.isclose(score, float(row["mean_validation_r2"]),
+                               rtol=0, atol=1e-12, equal_nan=True)):
+            raise RuntimeError("Aggregate gate or score mismatch")
+        if gate and epoch >= 10:
+            eligible.append((score, -epoch))
+    if not eligible or -max(eligible)[1] != selected_epoch:
+        raise RuntimeError("Selected epoch differs from the audited optimum")
+    return {"n_epochs": len(rows), "n_gate_passing_epochs_10_to_120": len(eligible),
+            "audited_selected_epoch": selected_epoch,
+            "audited_selected_mean_validation_r2": max(eligible)[0]}
+
+
+def validate_history(path: Path, selected_epoch: int, spec=None) -> dict:
     with path.open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     epochs = [int(row["epoch"]) for row in rows]
     if epochs != list(range(121)):
         raise RuntimeError(f"Epoch history is incomplete: {epochs[:3]}...{epochs[-3:]}")
+    if spec and len(spec["names"]) > 1:
+        with np.load(path.with_name("target_normalization.npz")) as limits:
+            return validate_multi_history(rows, path, selected_epoch, spec, dict(limits))
     eligible = []
     for row in rows:
         for key, value in row.items():
@@ -148,8 +197,15 @@ def main(root: Path) -> None:
         selected_epoch = int(result["selected_epoch"])
         if not 10 <= selected_epoch <= 120:
             raise RuntimeError(f"Round {round_number} invalid selected epoch {selected_epoch}")
+        spec = config.get("target_schema")
+        if round_number == ROUNDS[0]:
+            reference_spec = spec
+        if spec != reference_spec or spec != result.get("target_schema"):
+            raise RuntimeError("Inconsistent target schemas across results or rounds")
+        names = spec["names"] if spec else [None]
+        multi = len(names) > 1
         history_audit = validate_history(run / "training_loss_history.csv",
-                                         selected_epoch)
+                                         selected_epoch, spec)
         for state_name in ("all_epoch_model_states.pth",
                            "selected_model_state.pth",
                            "selected_uncertainty_state.pth",
@@ -176,19 +232,46 @@ def main(root: Path) -> None:
                     sha256(path) != artifact["sha256"]):
                 raise RuntimeError(
                     f"Round {round_number} projection artifact integrity failure: {path}")
+        if spec:
+            with np.load(run / "target_normalization.npz") as norm:
+                targets.check_bundle(read_json(run / "model_architecture.json"), norm, config)
+            with np.load(run / "selected_results.npz") as data:
+                if (data["target_names"].tolist() != names or
+                        data["target_columns"].tolist() != spec["columns"] or
+                        data["prediction_train"].shape != (192, len(names)) or
+                        data["prediction_validation"].shape != (41, len(names)) or
+                        data["prediction_weights"].shape != (50, len(names))):
+                    raise RuntimeError("Selected target columns or dimensions changed")
         selected = result["selected_result"]
         if not finite_tree(selected) or not finite_tree(
                 result["selected_uncertainty_values"]):
             raise RuntimeError(f"Round {round_number} has nonfinite selected results")
-        train = selected["training_prediction"]
-        valid = selected["validation_prediction"]
-        if not (valid["r"] > 0 and valid["r2_conventional"] > 0 and
-                train["r2_conventional"] > 0 and
-                0.25 <= valid["prediction_sd_ratio"] <= 2.0 and
-                0.25 <= valid["calibration_slope_y_on_prediction"] <= 2.0):
+        def by_target(key, name):
+            values = selected[key]
+            return values[name] if multi else values
+
+        passes = []
+        for name in names:
+            train = by_target("training_prediction", name)
+            valid = by_target("validation_prediction", name)
+            passed = (valid["r"] is not None and valid["r"] > 0 and valid["r2_conventional"] > 0 and
+                      train["r2_conventional"] > 0 and
+                      0.25 <= valid["prediction_sd_ratio"] <= 2.0 and
+                      0.25 <= valid["calibration_slope_y_on_prediction"] <= 2.0)
+            audit = result["selection_gate_audit"]
+            if multi:
+                audit = audit[name]
+            passes.append(passed and all(audit.values()))
+        if multi:
+            if not all(a["prediction_in_training_derived_range"]
+                       for a in result["selection_gate_audit"].values()):
+                raise RuntimeError("Selected predictions outside training-derived bounds")
+            mean_score = np.mean([by_target("validation_prediction", n)["r2_conventional"]
+                                  for n in names])
+            if mean_score != history_audit["audited_selected_mean_validation_r2"]:
+                raise RuntimeError("Selected metrics differ from history")
+        if not any(passes):
             raise RuntimeError(f"Round {round_number} selected prediction gate failure")
-        if not all(result["selection_gate_audit"].values()):
-            raise RuntimeError(f"Round {round_number} recorded gate failure")
         output_spatial = selected["raw_skpcr_output_map_collinearity"]
         if len(output_spatial) != 5 or any(
                 item["fraction_abs_r_gt_0p95"] >= 0.10 for item in output_spatial):
@@ -208,35 +291,44 @@ def main(root: Path) -> None:
             image_audit.append({"path": str(path), "shape": list(shape),
                                 "sha256": item["sha256"]})
 
-        loading = selected["training_loading_target_correlations"]
-        summary_rows.append({
-            "round": round_number,
-            "seed": seed,
-            "selected_epoch": selected_epoch,
-            "train_r": train["r"],
-            "train_r2": train["r2_conventional"],
-            "validation_r": valid["r"],
-            "validation_r2": valid["r2_conventional"],
-            "validation_mae": valid["mae"],
-            "validation_rmse": valid["rmse"],
-            "validation_prediction_sd_ratio": valid["prediction_sd_ratio"],
-            "validation_calibration_slope": valid[
-                "calibration_slope_y_on_prediction"],
-            "mean_train_coefficient_reconstruction_r2": float(np.mean(
-                selected["training_coefficient_reconstruction_r2_by_modality"])),
-            "mean_validation_coefficient_reconstruction_r2": float(np.mean(
-                selected["validation_coefficient_reconstruction_r2_by_modality"])),
-            "n_loading_cdr_significant_bh_0p05": loading[
-                "n_significant_bh_0p05"],
-            "median_abs_loading_cdr_r": loading["median_abs_r"],
-            "max_abs_loading_cdr_r": loading["max_abs_r"],
-            "worst_output_map_p95_abs_r": max(
-                item["p95_abs_r"] for item in output_spatial),
-            "worst_output_map_fraction_abs_r_gt_0p95": max(
-                item["fraction_abs_r_gt_0p95"] for item in output_spatial),
-            "n_gate_passing_epochs": history_audit[
-                "n_gate_passing_epochs_10_to_120"],
-        })
+        for name in names:
+            train = by_target("training_prediction", name)
+            valid = by_target("validation_prediction", name)
+            loading = by_target("training_loading_target_correlations", name)
+            summary_rows.append({
+                **({"target": name} if spec else {}),
+                "round": round_number,
+                "seed": seed,
+                "selected_epoch": selected_epoch,
+                "train_r": train["r"],
+                "train_r2": train["r2_conventional"],
+                "validation_r": valid["r"],
+                "validation_r2": valid["r2_conventional"],
+                "validation_mae": valid["mae"],
+                "validation_rmse": valid["rmse"],
+                "validation_prediction_sd_ratio": valid["prediction_sd_ratio"],
+                "validation_calibration_slope": valid[
+                    "calibration_slope_y_on_prediction"],
+                "mean_train_coefficient_reconstruction_r2": float(np.mean(
+                    selected["training_coefficient_reconstruction_r2_by_modality"])),
+                "mean_validation_coefficient_reconstruction_r2": float(np.mean(
+                    selected["validation_coefficient_reconstruction_r2_by_modality"])),
+                "n_loading_cdr_significant_bh_0p05": loading[
+                    "n_significant_bh_0p05"],
+                "median_abs_loading_cdr_r": loading["median_abs_r"],
+                "max_abs_loading_cdr_r": loading["max_abs_r"],
+                "worst_output_map_p95_abs_r": max(
+                    item["p95_abs_r"] for item in output_spatial),
+                "worst_output_map_fraction_abs_r_gt_0p95": max(
+                    item["fraction_abs_r_gt_0p95"] for item in output_spatial),
+                "n_gate_passing_epochs": history_audit[
+                    "n_gate_passing_epochs_10_to_120"],
+            })
+            if spec:
+                row = summary_rows[-1]
+                for key in list(row):
+                    if "loading_cdr" in key:
+                        row[key.replace("loading_cdr", "loading_target")] = row.pop(key)
         audits.append({"round": round_number, "seed": seed,
                        "history_audit": history_audit,
                        "image_audit": image_audit})
@@ -246,22 +338,27 @@ def main(root: Path) -> None:
         writer = csv.DictWriter(stream, fieldnames=list(summary_rows[0]))
         writer.writeheader()
         writer.writerows(summary_rows)
-    numeric = [key for key in summary_rows[0] if key not in {"round", "seed"}]
-    aggregate = {
-        key: {
-            "mean": float(np.mean([row[key] for row in summary_rows])),
-            "min": float(np.min([row[key] for row in summary_rows])),
-            "max": float(np.max([row[key] for row in summary_rows])),
-        }
-        for key in numeric
-    }
+
+    def summarize(records):
+        numeric = [key for key in records[0] if key not in {"round", "seed", "target"}]
+        result = {}
+        for key in numeric:
+            values = [row[key] for row in records]
+            result[key] = (None if None in values else
+                           {"mean": float(np.mean(values)), "min": float(np.min(values)),
+                            "max": float(np.max(values))})
+        return result
+
+    aggregate = ({name: summarize([r for r in summary_rows if r["target"] == name])
+                  for name in names} if len(names) > 1 else summarize(summary_rows))
     summary = {
         "status": "PASS",
         "rounds": 10,
         "fresh_dictionary_learning_per_round": True,
         "fixed_uncertainty_all_four_groups": True,
         "validation_checkpoint_selection": True,
-        "selection_metric": "conventional validation R2",
+        "target_schema": spec,
+        "selection_metric": "mean validation R2" if multi else "conventional validation R2",
         "external_projection_bundle_validated": True,
         "held_out_test_accessed": False,
         "aggregate": aggregate,
