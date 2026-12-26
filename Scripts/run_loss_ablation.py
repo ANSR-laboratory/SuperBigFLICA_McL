@@ -23,6 +23,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+
+import target_utils as targets
+from target_utils import prediction_metrics, safe_corr
 from torch.utils.data import DataLoader
 
 
@@ -65,49 +68,6 @@ def set_seed(seed: int) -> None:
         torch.use_deterministic_algorithms(True, warn_only=True)
     except TypeError:
         torch.use_deterministic_algorithms(True)
-
-
-def safe_corr(a, b) -> float:
-    a = np.asarray(a, dtype=np.float64).ravel()
-    b = np.asarray(b, dtype=np.float64).ravel()
-    keep = np.isfinite(a) & np.isfinite(b)
-    a, b = a[keep], b[keep]
-    if a.size < 2 or np.std(a) == 0 or np.std(b) == 0:
-        return float("nan")
-    return float(np.corrcoef(a, b)[0, 1])
-
-
-def prediction_metrics(y, pred) -> dict:
-    y = np.asarray(y, dtype=np.float64).ravel()
-    pred = np.asarray(pred, dtype=np.float64).ravel()
-    keep = np.isfinite(y) & np.isfinite(pred)
-    y, pred = y[keep], pred[keep]
-    residual = y - pred
-    sse = float(np.dot(residual, residual))
-    centered = y - np.mean(y)
-    sst = float(np.dot(centered, centered))
-    pred_sd = float(np.std(pred, ddof=0))
-    target_sd = float(np.std(y, ddof=0))
-    if pred_sd > 0:
-        slope, intercept = np.polyfit(pred, y, 1)
-    else:
-        slope, intercept = float("nan"), float("nan")
-    return {
-        "n": int(y.size),
-        "r": safe_corr(y, pred),
-        "r2_conventional": float(1.0 - sse / sst) if sst > 0 else float("nan"),
-        "mae": float(np.mean(np.abs(residual))),
-        "rmse": float(np.sqrt(np.mean(residual ** 2))),
-        "target_mean": float(np.mean(y)),
-        "target_sd": target_sd,
-        "prediction_mean": float(np.mean(pred)),
-        "prediction_sd": pred_sd,
-        "prediction_sd_ratio": float(pred_sd / target_sd) if target_sd > 0 else float("nan"),
-        "prediction_min": float(np.min(pred)),
-        "prediction_max": float(np.max(pred)),
-        "calibration_slope_y_on_prediction": float(slope),
-        "calibration_intercept_y_on_prediction": float(intercept),
-    }
 
 
 def metrics_gate(mode: str, train: dict, validation: dict) -> bool:
@@ -162,7 +122,8 @@ def synthetic_data(seed: int, n_train=192, n_validation=41,
              "noise_sd_fraction_of_signal_sd": 0.35})
 
 
-def load_adni_data(root: Path, target_train: Path, target_validation: Path):
+def load_adni_data(root: Path, target_train: Path, target_validation: Path,
+                   columns="0", names=None):
     x_train, x_validation, artifacts = [], [], []
     for modality in range(5):
         coeff_path = root / "coefficient_diagnostics" / f"modality_{modality}_raw_coefficients.npz"
@@ -198,15 +159,12 @@ def load_adni_data(root: Path, target_train: Path, target_validation: Path):
             "active_directions": int(active.sum()),
             "validation_standardized_abs_max": float(np.max(np.abs(validation_z))),
         })
-    train_targets_full = np.genfromtxt(target_train, delimiter=",", dtype=np.float64)
-    validation_targets_full = np.genfromtxt(target_validation, delimiter=",", dtype=np.float64)
-    y_train = np.atleast_2d(train_targets_full)[:, [0]].astype(np.float32)
-    y_validation = np.atleast_2d(validation_targets_full)[:, [0]].astype(np.float32)
-    if y_train.shape != (192, 1) or y_validation.shape != (41, 1):
-        raise ValueError(f"Unexpected target shapes {y_train.shape}, {y_validation.shape}")
-    if not np.isfinite(y_train).all() or not np.isfinite(y_validation).all():
-        raise ValueError("Nonfinite CDR-SB targets")
+    y_train, spec = targets.read_targets(
+        target_train, 192, columns, names, require_variation=True)
+    y_validation, _ = targets.read_targets(
+        target_validation, 41, expected=spec, require_variation=True)
     provenance = {
+        "target_schema": spec,
         "source_root": str(root),
         "target_train": str(target_train),
         "target_train_sha256": sha256(target_train),
@@ -224,14 +182,14 @@ def grad_norm(parameter) -> float:
     return float(parameter.grad.detach().norm().cpu().item())
 
 
-def evaluate(model, x, y_z, y_mean, y_sd, device):
+def evaluate(model, x, y_z, y_mean, y_sd, device, names=None):
     model.eval()
     tensors = [torch.as_tensor(m, dtype=torch.float32, device=device) for m in x]
     with torch.no_grad():
         _, _, latent, pred_z, _ = model(tensors, device)
     pred = pred_z.cpu().numpy() * y_sd + y_mean
     y = y_z * y_sd + y_mean
-    return prediction_metrics(y, pred), pred, latent.cpu().numpy()
+    return prediction_metrics(y, pred, names), pred, latent.cpu().numpy()
 
 
 def spatial_collinearity(model) -> dict:
@@ -259,9 +217,14 @@ def run(args):
 
     if args.mode == "synthetic":
         x_train, x_validation, y_train, y_validation, data_provenance = synthetic_data(args.seed)
+        spec = targets.schema(y_train.shape[1], args.target_columns, args.target_names)
     else:
         x_train, x_validation, y_train, y_validation, data_provenance = load_adni_data(
-            Path(args.adni_root), Path(args.target_train), Path(args.target_validation))
+            Path(args.adni_root), Path(args.target_train), Path(args.target_validation),
+            args.target_columns, args.target_names)
+        spec = data_provenance["target_schema"]
+    names = spec["names"]
+    multi = len(names) > 1
 
     nlat = 50
     y_mean = y_train.mean(axis=0)
@@ -280,6 +243,8 @@ def run(args):
         "lambdas": condition["lambdas"],
         "seed": args.seed,
         "nlat": nlat,
+        "target_schema": spec,
+        "target_normalization": targets.normalization(y_mean, y_sd),
         "n_features_per_modality": [int(m.shape[1]) for m in x_train],
         "n_train": int(len(y_train)),
         "n_validation": int(len(y_validation)),
@@ -308,15 +273,18 @@ def run(args):
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
         "slurm_array_task_id": os.environ.get("SLURM_ARRAY_TASK_ID"),
     }
+    if multi:
+        configuration["checkpoint_rule"] = "highest mean validation R2 among eligible epochs"
+        configuration["gate"] = "v2.0 target guards, at least one performance pass"
     json_write(output / "configuration.json", configuration)
 
     set_seed(args.seed)
     device = torch.device(args.device)
     model = sbf.SupervisedFLICAmodel(
-        [m.shape[1] for m in x_train], nlat, 1,
+        [m.shape[1] for m in x_train], nlat, y_train.shape[1],
         dropout=args.dropout, device=device).to(device)
     loss_fun = sbf.loss_SuperBigFLICA_regression(
-        1, len(x_train), len(y_train), device=device,
+        y_train.shape[1], len(x_train), len(y_train), device=device,
         auto_weight=condition["auto_weight"], lambdas=condition["lambdas"]).to(device)
     optimizer = torch.optim.RMSprop(model.parameters(), lr=args.lr, momentum=0.9)
     optimizer_loss = torch.optim.Adam(loss_fun.parameters(), lr=args.lr)
@@ -328,7 +296,8 @@ def run(args):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=model_steps)
     scheduler_loss = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_loss, T_max=loss_steps)
 
-    history = []
+    history, details = [], []
+    low, high = targets.bounds(y_train, y_sd)
     selected = None
     for epoch in range(args.max_epoch + 1):
         torch.manual_seed(epoch)
@@ -357,9 +326,20 @@ def run(args):
             batches += 1
 
         train_metrics, pred_train, latent_train = evaluate(
-            model, x_train, y_train_z, y_mean, y_sd, device)
+            model, x_train, y_train_z, y_mean, y_sd, device, names)
         validation_metrics, pred_validation, latent_validation = evaluate(
-            model, x_validation, y_validation_z, y_mean, y_sd, device)
+            model, x_validation, y_validation_z, y_mean, y_sd, device, names)
+        if multi:
+            gate, checks, score = targets.select_targets(
+                train_metrics, validation_metrics, pred_validation, low, high, names)
+            details.extend(targets.epoch_rows(epoch, names, train_metrics, validation_metrics, checks))
+            if gate and (selected is None or score > selected["score"]):
+                selected = {"epoch": epoch, "score": score, "train_metrics": train_metrics,
+                            "validation_metrics": validation_metrics,
+                            "state_dict": copy.deepcopy(model.state_dict())}
+            history.append({"epoch": epoch, "gate_pass": gate, "mean_validation_r2": score,
+                            **{f"loss_{k}": v / batches for k, v in accum.items()}})
+            continue
         gate = metrics_gate(args.mode, train_metrics, validation_metrics)
         sigmas = {
             name: float(getattr(loss_fun, name).detach().cpu().ravel()[0])
@@ -398,6 +378,11 @@ def run(args):
         writer = csv.DictWriter(stream, fieldnames=list(history[0]))
         writer.writeheader()
         writer.writerows(history)
+    if multi:
+        with (output / "target_epoch_metrics.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(details[0]))
+            writer.writeheader()
+            writer.writerows(details)
     final = history[-1]
     summary = {
         "status": "success",
@@ -407,14 +392,14 @@ def run(args):
         "selected_epoch": None if selected is None else selected["epoch"],
         "selected_train_metrics": None if selected is None else selected["train_metrics"],
         "selected_validation_metrics": None if selected is None else selected["validation_metrics"],
-        "final_train_metrics": {k.removeprefix("train_"): v for k, v in final.items() if k.startswith("train_")},
-        "final_validation_metrics": {k.removeprefix("validation_"): v for k, v in final.items() if k.startswith("validation_")},
+        "final_train_metrics": train_metrics if multi else {k.removeprefix("train_"): v for k, v in final.items() if k.startswith("train_")},
+        "final_validation_metrics": validation_metrics if multi else {k.removeprefix("validation_"): v for k, v in final.items() if k.startswith("validation_")},
         "final_spatial_collinearity": spatial_collinearity(model),
         "held_out_test_accessed": False,
     }
     if selected is not None:
         torch.save(selected["state_dict"], output / "selected_model_state.pth")
-    json_write(output / "summary.json", summary)
+    json_write(output / "summary.json", targets.json_metrics(summary) if multi else summary)
     configuration["status"] = "success"
     json_write(output / "configuration.json", configuration)
     (output / "_SUCCESS").write_text("success\n")
@@ -433,6 +418,7 @@ def parse_args():
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--adni-root")
+    targets.add_arguments(parser)
     parser.add_argument("--target-train")
     parser.add_argument("--target-validation")
     args = parser.parse_args()

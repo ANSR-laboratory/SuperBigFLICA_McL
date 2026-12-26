@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 import sbf_utils as sbf
+import target_utils as targets
 
 
 def sha256(path: Path) -> str:
@@ -130,13 +131,18 @@ def main() -> None:
     with torch.no_grad():
         _, _, latent, prediction_z, _ = model(normalized, "cpu")
     target_norm = np.load(source / "target_normalization.npz", allow_pickle=False)
+    spec = targets.check_bundle(architecture, target_norm)
     prediction = (prediction_z.cpu().numpy().astype(np.float64) *
                   target_norm["sd"] + target_norm["mean"])
     latent = latent.cpu().numpy().astype(np.float64)
-    np.savetxt(args.output / "predicted_cdrsb.csv", prediction, delimiter=",")
+    if spec is not None:
+        targets.write_named(args.output / "predictions.csv", prediction, spec["names"])
+    if spec is None or spec["columns"] == [0]:
+        np.savetxt(args.output / "predicted_cdrsb.csv", prediction, delimiter=",")
     np.savetxt(args.output / "component_loadings.csv", latent, delimiter=",")
     provenance = {
         "status": "PASS",
+        "target_schema": spec,
         "inference_only": True,
         "dictionary_refit": False,
         "normalization_refit": False,

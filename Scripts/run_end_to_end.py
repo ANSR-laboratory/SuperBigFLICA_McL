@@ -28,51 +28,16 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-import run_loss_ablation as base
 import run_nested_cv as common
 import sbf_utils as sbf
+import target_utils as targets
+from target_utils import prediction_selection_gate  # public smoke-test API
 
 
 MODALITIES = ["CT", "TAU", "PSA", "GM", "AMY"]
 FILETYPES = [".mgh", ".gz", ".mgh", ".gz", ".gz"]
 EXPECTED_N = {"train": 192, "validation": 41}
 UPSTREAM_COMMIT = "cb0b2e7d07526d203204df2b8822107eab78d971"
-
-
-def prediction_selection_gate(train_metrics: dict, validation_metrics: dict,
-                              prediction: np.ndarray,
-                              allowed_min: np.ndarray,
-                              allowed_max: np.ndarray) -> tuple[bool, dict]:
-    """Prespecified gate applied before validation R2 can select an epoch."""
-    required = (
-        validation_metrics["r"], validation_metrics["r2_conventional"],
-        validation_metrics["rmse"], validation_metrics["prediction_sd_ratio"],
-        validation_metrics["calibration_slope_y_on_prediction"],
-        train_metrics["r2_conventional"],
-    )
-    finite = bool(np.isfinite(np.asarray(required, dtype=float)).all() and
-                  np.isfinite(prediction).all())
-    in_range = bool(finite and
-                    np.all(prediction >= allowed_min[None, :]) and
-                    np.all(prediction <= allowed_max[None, :]))
-    positive_r = bool(finite and validation_metrics["r"] > 0.0)
-    positive_r2 = bool(finite and validation_metrics["r2_conventional"] > 0.0)
-    positive_train_r2 = bool(finite and train_metrics["r2_conventional"] > 0.0)
-    sd_valid = bool(finite and
-                    0.25 <= validation_metrics["prediction_sd_ratio"] <= 2.0)
-    calibration_valid = bool(
-        finite and 0.25 <=
-        validation_metrics["calibration_slope_y_on_prediction"] <= 2.0)
-    audit = {
-        "finite": finite,
-        "prediction_in_training_derived_range": in_range,
-        "positive_validation_r": positive_r,
-        "positive_validation_conventional_r2": positive_r2,
-        "positive_training_conventional_r2": positive_train_r2,
-        "validation_prediction_sd_ratio_in_0p25_to_2": sd_valid,
-        "validation_calibration_slope_in_0p25_to_2": calibration_valid,
-    }
-    return bool(all(audit.values())), audit
 
 
 def utc_now() -> str:
@@ -100,12 +65,8 @@ def write_csv(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def load_target(path: Path, n: int) -> np.ndarray:
-    values = sbf.load_nidp_csv(path)
-    target = np.asarray(values[:, [0]], dtype=np.float32)
-    if target.shape != (n, 1) or not np.isfinite(target).all():
-        raise ValueError(f"Invalid target {path}: {target.shape}")
-    return target
+def load_target(path: Path, n: int, columns="0", names=None) -> np.ndarray:
+    return targets.read_targets(path, n, columns, names, require_variation=True)[0]
 
 
 def split_name(name: str) -> str:
@@ -143,6 +104,8 @@ def bh_significant_loading_correlations(latent: np.ndarray,
                                         target: np.ndarray) -> dict:
     from scipy.stats import pearsonr
 
+    if np.asarray(target).size != len(latent):
+        raise ValueError("Compute loading correlations separately for each target")
     target = np.asarray(target).ravel()
     rows = []
     for component in range(latent.shape[1]):
@@ -188,11 +151,11 @@ def prepare_dictionary_data(args, output: Path, train_target: np.ndarray):
     if visible != expected:
         raise RuntimeError(f"Input view must contain exactly {expected}; found {visible}")
 
-    # Dummy masks allow raw validation imaging to be projected without opening
-    # validation targets.  No test directories are visible to this process.
+    # Dummy masks allow raw validation imaging to be projected without
+    # passing validation labels to the imaging loader. Test directories stay hidden.
     img_data, img_info, loaded_names = sbf.SBF_load(
-        opts, train_target, np.zeros((1, 1), dtype=np.float32),
-        np.zeros((EXPECTED_N["validation"], 1), dtype=np.float32))
+        opts, train_target, np.zeros((1, train_target.shape[1]), dtype=np.float32),
+        np.zeros((EXPECTED_N["validation"], train_target.shape[1]), dtype=np.float32))
     grouped = {split: {} for split in EXPECTED_N}
     for directory_name, matrix, loader_scale in zip(
             loaded_names, img_data, img_info["scaling_data_transform"]):
@@ -315,10 +278,20 @@ def run(args) -> None:
     try:
         train_target_path = Path(args.target_train)
         validation_target_path = Path(args.target_validation)
-        train_target = load_target(train_target_path, EXPECTED_N["train"])
+        train_target, spec = targets.read_targets(
+            train_target_path, EXPECTED_N["train"],
+            getattr(args, "target_columns", "0"), getattr(args, "target_names", None),
+            require_variation=True)
+        validation_target, _ = targets.read_targets(
+            validation_target_path, EXPECTED_N["validation"], expected=spec,
+            require_variation=True)
+        validation_target_sha = sha256(validation_target_path)
+        names = spec["names"]
+        multi = len(names) > 1
         configuration = {
             "status": "running",
             "started_utc": utc_now(),
+            "target_schema": spec,
             "round": args.round,
             "seed": args.seed,
             "workflow": "fresh raw imaging -> fresh dictionary -> repaired neural SBF",
@@ -354,6 +327,9 @@ def run(args) -> None:
                 "epochs_evaluated_for_selection": [10, args.epochs],
                 "validation_checkpoint_selection": True,
                 "selection_rule": (
+                    "All predictions finite and in validation bounds, all R2 defined, "
+                    "at least one target passes all checks. Maximize mean validation "
+                    "R2 over all targets, then prefer the earlier epoch." if multi else
                     "among gate-passing epochs, maximize validation conventional "
                     "R2; break ties by lower RMSE then earlier epoch"),
                 "selection_gate": {
@@ -379,7 +355,7 @@ def run(args) -> None:
                          "upstream_commit": UPSTREAM_COMMIT},
             "scripts": {name: sha256(Path(__file__).parent / name) for name in
                         ("run_end_to_end.py", "sbf_utils.py", "run_nested_cv.py",
-                         "run_loss_ablation.py")},
+                         "run_loss_ablation.py", "target_utils.py")},
             "slurm": {key: os.environ.get(key) for key in
                       ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID",
                        "SLURM_ARRAY_TASK_ID", "SLURM_CPUS_PER_TASK")},
@@ -395,20 +371,16 @@ def run(args) -> None:
         y_sd = train_target.std(axis=0)
         y_sd[y_sd == 0] = 1.0
         y_train_z = ((train_target - y_mean) / y_sd).astype(np.float32)
-        validation_target = load_target(validation_target_path,
-                                        EXPECTED_N["validation"])
-        validation_target_sha = sha256(validation_target_path)
+        configuration["target_normalization"] = targets.normalization(y_mean, y_sd)
         y_validation_z = ((validation_target - y_mean) / y_sd).astype(np.float32)
         target_min = np.min(train_target, axis=0)
         target_max = np.max(train_target, axis=0)
-        target_range = np.maximum(target_max - target_min, y_sd)
-        allowed_min = target_min - target_range
-        allowed_max = target_max + target_range
+        allowed_min, allowed_max = targets.bounds(train_target, y_sd)
         device = torch.device(args.device)
         model, initialization = common.build_model(
             x_train, y_train_z, args.seed, args.dropout, device)
         loss_fun = sbf.loss_SuperBigFLICA_regression(
-            1, len(x_train), len(train_target), device=device,
+            train_target.shape[1], len(x_train), len(train_target), device=device,
             auto_weight=[0, 0, 0, 0], lambdas=[1, 1, 1, 1]).to(device)
         optimizer = torch.optim.RMSprop(model.parameters(), lr=args.lr,
                                         momentum=0.9)
@@ -421,7 +393,7 @@ def run(args) -> None:
         configuration["initialization_diagnostics"] = initialization
         write_json(output / "configuration.json", configuration)
 
-        history, states = [], {}
+        history, detail, states = [], [], {}
         selected = None
         for epoch in range(args.epochs + 1):
             torch.manual_seed(args.seed + epoch)
@@ -439,12 +411,15 @@ def run(args) -> None:
                 scheduler.step()
                 sums += np.asarray([float(value.detach().cpu()) for value in losses])
             train_eval = common.evaluate(model, x_train, y_train_z,
-                                         y_mean, y_sd, device)
+                                         y_mean, y_sd, device, names)
             validation_eval = common.evaluate(
-                model, x_validation, y_validation_z, y_mean, y_sd, device)
-            gate, gate_audit = prediction_selection_gate(
+                model, x_validation, y_validation_z, y_mean, y_sd, device, names)
+            gate, checks, score = targets.select_targets(
                 train_eval["prediction"], validation_eval["prediction"],
-                validation_eval["predicted_values"], allowed_min, allowed_max)
+                validation_eval["predicted_values"], allowed_min, allowed_max, names)
+            detail.extend(targets.epoch_rows(epoch, names, train_eval["prediction"],
+                                             validation_eval["prediction"], checks))
+            gate_audit = checks if multi else checks[names[0]]
             sigma_values = {
                 name: getattr(loss_fun, name).detach().cpu().numpy().tolist()
                 for name in ("sigma1", "sigma2", "sigma3", "sigma4", "sigma5")
@@ -454,19 +429,17 @@ def run(args) -> None:
                         for index, name in enumerate(("total", "reconstruction",
                                                      "spatial", "target",
                                                      "prediction_penalty"))})
-            row.update({f"train_{key}": value
-                        for key, value in train_eval["prediction"].items()})
-            row.update({f"validation_{key}": value
-                        for key, value in validation_eval["prediction"].items()})
-            row.update({f"gate_{key}": value for key, value in gate_audit.items()})
+            if multi:
+                row["mean_validation_r2"] = score
+                row["n_targets_passing"] = sum(all(c.values()) for c in checks.values())
+            else:
+                row.update({key: value for key, value in detail[-1].items()
+                            if key.startswith(("train_", "validation_", "gate_"))})
             history.append(row)
             states[epoch] = copy.deepcopy(model.state_dict())
             if gate and epoch >= 10:
-                candidate_key = (
-                    float(validation_eval["prediction"]["r2_conventional"]),
-                    -float(validation_eval["prediction"]["rmse"]),
-                    -int(epoch),
-                )
+                candidate_key = ((score, -epoch) if multi else
+                                 (score, -float(row["validation_rmse"]), -epoch))
                 if selected is None or candidate_key > selected["key"]:
                     selected = {
                         "key": candidate_key,
@@ -481,31 +454,43 @@ def run(args) -> None:
             print(json.dumps({"round": args.round, "epoch": epoch,
                               "loss_total": row["loss_total"],
                               "gate": gate,
-                              "validation_r": row["validation_r"],
-                              "validation_r2": row["validation_r2_conventional"]}),
+                              "validation_r2" if not multi else "mean_validation_r2": score,
+                              **({} if multi else {"validation_r": row["validation_r"]})}),
                   flush=True)
         if len(states) != args.epochs + 1:
             raise RuntimeError("Not all epoch states were retained")
+        write_csv(output / "training_loss_history.csv", history)
+        write_csv(output / "target_epoch_metrics.csv", detail)
         if selected is None:
             raise RuntimeError("No epoch passed the prespecified selection gate")
-        write_csv(output / "training_loss_history.csv", history)
         torch.save(states, output / "all_epoch_model_states.pth")
 
         model.load_state_dict(selected["model_state"])
         loss_fun.load_state_dict(selected["uncertainty_state"])
         train_eval = common.evaluate(model, x_train, y_train_z,
-                                     y_mean, y_sd, device)
+                                     y_mean, y_sd, device, names)
         validation_eval = common.evaluate(model, x_validation,
-                                          y_validation_z, y_mean, y_sd, device)
+                                          y_validation_z, y_mean, y_sd, device, names)
         parameter_spatial, output_spatial, output_dictionary_maps = (
             map_diagnostics(model, train_eval["latent"], x_train, dictionaries))
-        loading_target = bh_significant_loading_correlations(
-            train_eval["latent"], train_target)
+        correlations = {
+            name: bh_significant_loading_correlations(train_eval["latent"], train_target[:, i])
+            for i, name in enumerate(names)}
+        loading_target = correlations if multi else correlations[names[0]]
+        write_csv(output / "loading_target_correlations.csv", [
+            {"target": name, **entry} for name in names
+            for entry in correlations[name]["components"]])
+        for split, evaluated in (("train", train_eval), ("validation", validation_eval)):
+            targets.write_named(output / f"prediction_{split}.csv",
+                                evaluated["predicted_values"], names)
+        targets.write_named(output / "prediction_weights.csv",
+                            model.weight_pred.detach().cpu().numpy(), names)
         torch.save(selected["model_state"], output / "selected_model_state.pth")
         torch.save(selected["uncertainty_state"],
                    output / "selected_uncertainty_state.pth")
         np.savez_compressed(
             output / "selected_results.npz",
+            target_names=names, target_columns=spec["columns"],
             selected_epoch=np.asarray([selected["epoch"]], dtype=np.int64),
             latent_train=train_eval["latent"],
             latent_validation=validation_eval["latent"],
@@ -516,6 +501,7 @@ def run(args) -> None:
             prediction_weights=model.weight_pred.detach().cpu().numpy())
         np.savez_compressed(
             output / "target_normalization.npz",
+            target_names=names, target_columns=spec["columns"],
             mean=y_mean.astype(np.float64), sd=y_sd.astype(np.float64),
             training_min=target_min.astype(np.float64),
             training_max=target_max.astype(np.float64),
@@ -527,7 +513,8 @@ def run(args) -> None:
             "standardized_coefficient_dimensions": [
                 int(matrix.shape[1]) for matrix in x_train],
             "components": 50,
-            "targets": 1,
+            "targets": len(names),
+            "target_schema": spec,
             "dropout": args.dropout,
             "target_standardization": "training mean and population SD",
         }
@@ -600,6 +587,8 @@ def run(args) -> None:
             "dictionary_learning_rerun": True,
             "prior_dictionary_coefficients_used_as_inputs": False,
             "selected_epoch": selected["epoch"],
+            "target_schema": spec,
+            "selection_score": selected["key"][0],
             "selection_rule": configuration["neural_repair"]["selection_rule"],
             "selection_gate_audit": selected["gate_audit"],
             "selected_uncertainty_values": selected["sigma_values"],
@@ -623,7 +612,7 @@ def run(args) -> None:
             "validation_checkpoint_selection": True,
             "held_out_test_evaluated": False,
         }
-        write_json(output / "results.json", result)
+        write_json(output / "results.json", targets.json_metrics(result) if multi else result)
         configuration.update({
             "status": "success",
             "completed_utc": utc_now(),
@@ -652,6 +641,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--input-view", required=True)
+    targets.add_arguments(parser)
     parser.add_argument("--target-train", required=True)
     parser.add_argument("--target-validation", required=True)
     parser.add_argument("--dictionary-dim", type=int, default=250)

@@ -40,7 +40,10 @@ def main(root: Path) -> None:
         (root / "validation" / "validation_summary.json").read_text())
     if validation["status"] != "PASS" or not validation["fixed_uncertainty_all_four_groups"]:
         raise RuntimeError("Training validation did not PASS as fixed-weight final model")
-    validation_by_round = {int(row["round"]): row for row in validation["rows"]}
+    spec = validation.get("target_schema")
+    names = spec["names"] if spec else [None]
+    validation_by_round = {(int(row["round"]), row.get("target")): row
+                           for row in validation["rows"]}
     for round_number, seed in enumerate(SEEDS, 1):
         directory = root / "test_evaluation" / f"round{round_number}_seed{seed}"
         if list(directory.glob("_FAILURE*")) or not (directory / "_SUCCESS").is_file():
@@ -53,32 +56,39 @@ def main(root: Path) -> None:
         if (not audit["held_out_test_evaluated"] or
                 audit["test_used_for_checkpoint_or_round_selection"]):
             raise RuntimeError(f"Test round {round_number} selection-lock failure")
-        selected_epoch = int(validation_by_round[round_number]["selected_epoch"])
+        if spec and audit.get("target_schema") != spec:
+            raise RuntimeError("Test target order differs from validation")
+        selected_epoch = int(validation_by_round[round_number, names[0]]["selected_epoch"])
         if int(audit["selected_epoch"]) != selected_epoch:
             raise RuntimeError(f"Test round {round_number} checkpoint changed")
-        metrics = audit["test_metrics"]
-        if not all(math.isfinite(float(metrics[key])) for key in METRICS):
-            raise RuntimeError(f"Test round {round_number} has nonfinite metrics")
         for item in audit["projection_diagnostics"]:
             if (not item["solver"]["converged"] or
                     item["standardized_abs_max"] > 100.0):
                 raise RuntimeError(f"Test round {round_number} projection failure")
         pred = np.loadtxt(directory / "pred_test.csv", delimiter=",", ndmin=2)
         latent = np.loadtxt(directory / "lat_test.csv", delimiter=",", ndmin=2)
-        if (pred.shape[1] != 1 or latent.shape != (pred.shape[0], 50) or
+        if (pred.shape[1] != len(names) or latent.shape != (pred.shape[0], 50) or
                 not np.isfinite(pred).all() or not np.isfinite(latent).all()):
             raise RuntimeError(f"Test round {round_number} saved array failure")
-        row = {
-            "round": round_number,
-            "seed": seed,
-            "validation_selected_epoch": selected_epoch,
-            "validation_r": validation_by_round[round_number]["validation_r"],
-            "validation_r2_conventional": validation_by_round[round_number]["validation_r2"],
-            "validation_mae": validation_by_round[round_number]["validation_mae"],
-            "validation_rmse": validation_by_round[round_number]["validation_rmse"],
-        }
-        row.update({f"test_{key}": metrics[key] for key in METRICS})
-        rows.append(row)
+        for name in names:
+            valid = validation_by_round[round_number, name]
+            metrics = audit["test_metrics"]
+            if len(names) > 1:
+                metrics = metrics[name]
+            if not all(math.isfinite(float(metrics[key])) for key in METRICS):
+                raise RuntimeError(f"Test round {round_number} has nonfinite metrics")
+            row = {
+                **({"target": name} if spec else {}),
+                "round": round_number,
+                "seed": seed,
+                "validation_selected_epoch": selected_epoch,
+                "validation_r": valid["validation_r"],
+                "validation_r2_conventional": valid["validation_r2"],
+                "validation_mae": valid["validation_mae"],
+                "validation_rmse": valid["validation_rmse"],
+            }
+            row.update({f"test_{key}": metrics[key] for key in METRICS})
+            rows.append(row)
         audits.append({
             "round": round_number,
             "test_evaluation_sha256": sha256(audit_path),
@@ -90,20 +100,26 @@ def main(root: Path) -> None:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    numeric = [key for key in rows[0] if key not in {"round", "seed"}]
-    aggregate = {
-        key: {
-            "mean": float(np.mean([float(row[key]) for row in rows])),
-            "sd_across_rounds": float(np.std(
-                [float(row[key]) for row in rows], ddof=1)),
-            "min": float(np.min([float(row[key]) for row in rows])),
-            "max": float(np.max([float(row[key]) for row in rows])),
+
+    def summarize(records):
+        numeric = [key for key in records[0] if key not in {"round", "seed", "target"}]
+        return {
+            key: None if any(row[key] is None for row in records) else {
+                "mean": float(np.mean([float(row[key]) for row in records])),
+                "sd_across_rounds": float(np.std(
+                    [float(row[key]) for row in records], ddof=1)),
+                "min": float(np.min([float(row[key]) for row in records])),
+                "max": float(np.max([float(row[key]) for row in records])),
+            }
+            for key in numeric
         }
-        for key in numeric
-    }
+
+    aggregate = ({name: summarize([r for r in rows if r["target"] == name])
+                  for name in names} if len(names) > 1 else summarize(rows))
     summary = {
         "status": "PASS",
         "rounds": 10,
+        "target_schema": spec,
         "locked_validation_selected_checkpoints": True,
         "test_used_for_checkpoint_or_round_selection": False,
         "held_out_test_evaluated": True,

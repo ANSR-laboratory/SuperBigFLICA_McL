@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 import sbf_utils as sbf
+import target_utils as targets
 
 
 MODALITIES = ["CT", "TAU", "PSA", "GM", "AMY"]
@@ -36,15 +37,15 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_target(path: Path) -> np.ndarray:
-    values = sbf.load_nidp_csv(path)
-    result = np.asarray(values[:, [0]], dtype=np.float32)
-    if result.ndim != 2 or result.shape[1] != 1 or not np.isfinite(result).all():
-        raise ValueError(f"Invalid target file {path}: {result.shape}")
-    return result
+def load_target(path: Path, columns="0", names=None) -> np.ndarray:
+    return targets.read_targets(path, columns=columns, names=names)[0]
 
 
-def prediction_metrics(target: np.ndarray, prediction: np.ndarray) -> dict:
+def prediction_metrics(target, prediction, names=None) -> dict:
+    return targets.per_target(_single_metrics, target, prediction, names)
+
+
+def _single_metrics(target: np.ndarray, prediction: np.ndarray) -> dict:
     target = np.asarray(target, dtype=np.float64).reshape(-1)
     prediction = np.asarray(prediction, dtype=np.float64).reshape(-1)
     if target.shape != prediction.shape or not np.isfinite(prediction).all():
@@ -100,8 +101,8 @@ def evaluate(args) -> None:
             raise RuntimeError("Source training round is not cleanly validated")
         config = json.loads((source / "configuration.json").read_text())
         result = json.loads((source / "results.json").read_text())
-        if (config["round"], config["seed"], result["selected_epoch"]) != (
-                args.round, seed, result["selected_epoch"]):
+        if (config["round"], config["seed"], result["round"], result["seed"]) != (
+                args.round, seed, args.round, seed):
             raise RuntimeError("Round/seed identity mismatch")
         if config["held_out_test_evaluated"] is not False:
             raise RuntimeError("Training configuration reports prior test evaluation")
@@ -116,9 +117,23 @@ def evaluate(args) -> None:
         train_target_path = target_root / "nIDP_CDRSB_matrix_training.csv"
         validation_target_path = target_root / "nIDP_CDRSB_matrix_validation.csv"
         test_target_path = target_root / "nIDP_CDRSB_matrix_test.csv"
-        train_target = load_target(train_target_path)
-        validation_target = load_target(validation_target_path)
-        test_target = load_target(test_target_path)
+        architecture = json.loads((source / "model_architecture.json").read_text())
+        target_norm = np.load(source / "target_normalization.npz", allow_pickle=False)
+        spec = targets.check_bundle(architecture, target_norm, config)
+        if spec is None:
+            # Legacy bundles used column zero without a saved schema.
+            train_target, spec = targets.read_targets(train_target_path, 192)
+        else:
+            if result.get("target_schema") != spec:
+                raise ValueError("Training result and target schema disagree")
+            for key, path in (("target_train", train_target_path),
+                              ("target_validation", validation_target_path)):
+                if sha256(path) != config[key]["sha256"]:
+                    raise ValueError(f"{key} CSV differs from training")
+            train_target, _ = targets.read_targets(train_target_path, 192, expected=spec)
+        targets.verify_declaration(spec, args.target_columns, args.target_names)
+        validation_target, _ = targets.read_targets(validation_target_path, 41, expected=spec)
+        test_target, _ = targets.read_targets(test_target_path, 41, expected=spec)
 
         fs_home = Path(os.environ["FREESURFER_HOME"])
         fsl_home = Path(os.environ["FSLDIR"])
@@ -196,7 +211,6 @@ def evaluate(args) -> None:
                 "solver": solver,
             })
 
-        architecture = json.loads((source / "model_architecture.json").read_text())
         model = sbf.SupervisedFLICAmodel(
             architecture["standardized_coefficient_dimensions"],
             architecture["components"], architecture["targets"],
@@ -207,12 +221,10 @@ def evaluate(args) -> None:
         model.eval()
         with torch.no_grad():
             _, _, latent, prediction_z, _ = model(normalized, "cpu")
-        target_norm = np.load(source / "target_normalization.npz",
-                              allow_pickle=False)
         prediction = (prediction_z.cpu().numpy().astype(np.float64) *
                       target_norm["sd"] + target_norm["mean"])
         latent = latent.cpu().numpy().astype(np.float64)
-        metrics = prediction_metrics(test_target, prediction)
+        metrics = prediction_metrics(test_target, prediction, spec["names"])
         audit = {
             "status": "success",
             "round": args.round,
@@ -227,6 +239,7 @@ def evaluate(args) -> None:
             "selection_lock": (
                 "Checkpoint was selected by validation conventional R2 before "
                 "test data were made visible; no retraining or reselection."),
+            "target_schema": spec,
             "test_metrics": metrics,
             "projection_diagnostics": projection_diagnostics,
             "held_out_test_evaluated": True,
@@ -238,6 +251,7 @@ def evaluate(args) -> None:
                       ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID",
                        "SLURM_ARRAY_TASK_ID")},
         }
+        targets.write_named(output / "prediction_test.csv", prediction, spec["names"])
         np.savetxt(output / "pred_test.csv", prediction, delimiter=",")
         np.savetxt(output / "lat_test.csv", latent, delimiter=",")
         (output / "test_evaluation.json").write_text(
@@ -260,6 +274,7 @@ def main() -> None:
     parser.add_argument("--round", type=int, choices=range(1, 11), required=True)
     parser.add_argument("--input-view", required=True)
     parser.add_argument("--target-root", required=True)
+    targets.add_arguments(parser, evaluation=True)
     evaluate(parser.parse_args())
 
 

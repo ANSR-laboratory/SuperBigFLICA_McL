@@ -1,6 +1,13 @@
 # Changelog
 
-## v2.0 — October 2026 (current)
+## v2.1 — December 2026 (current)
+
+- Select ordered target columns and names. Column 0 remains the default, with a warning for unused columns. Reject constant selected targets in either split before dictionary learning.
+- Train one output per selected column. Record separate metrics, weights, predictions, loading correlations and epoch checks.
+- Select multi-output checkpoints by mean validation R² with per-output safeguards. Single-output selection is unchanged.
+- Check target order and training normalization during locked evaluation. Summarize each outcome separately across rounds.
+
+## v2.0 — October 2026
 
 **Bug fixes**
 - Training, validation, and test data are now all encoded against the same final dictionary (previously, training data used an earlier dictionary state).
