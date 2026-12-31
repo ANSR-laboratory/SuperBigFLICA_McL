@@ -4,7 +4,7 @@ SuperBigFLICA is a semi-supervised framework for multimodal neuroimaging data fu
 
 The current pipeline learns fresh dictionaries, uses fixed equal loss weights, and selects a model checkpoint using validation R² with prediction-quality checks. Training and held-out test evaluation are separate steps. Saved dictionaries and preprocessing state support projection of aligned external cohorts.
 
-**Versions.** The current version is v2.1 (December 2026). See [CHANGELOG.md](CHANGELOG.md) for changes.
+**Versions.** The current version is v2.1.1 (December 2026). See [CHANGELOG.md](CHANGELOG.md) for changes.
 For the repository snapshot from the period of the 2026 DADM publication, see tag [v1.0-DADM-2026](https://github.com/ANSR-laboratory/SuperBigFLICA_McL/tree/v1.0-DADM-2026).
 A correction to the published results is in preparation; this page will link to it once available.
 

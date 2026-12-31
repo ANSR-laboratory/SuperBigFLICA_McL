@@ -26,7 +26,7 @@ import torch
 
 import target_utils as targets
 from target_utils import prediction_metrics, safe_corr
-from torch.utils.data import DataLoader
+from sbf_utils import training_loader, validate_training_batches
 
 
 CONDITIONS = {
@@ -223,6 +223,7 @@ def run(args):
             Path(args.adni_root), Path(args.target_train), Path(args.target_validation),
             args.target_columns, args.target_names)
         spec = data_provenance["target_schema"]
+    validate_training_batches(len(y_train), args.batch_size)
     names = spec["names"]
     multi = len(names) > 1
 
@@ -288,9 +289,9 @@ def run(args):
         auto_weight=condition["auto_weight"], lambdas=condition["lambdas"]).to(device)
     optimizer = torch.optim.RMSprop(model.parameters(), lr=args.lr, momentum=0.9)
     optimizer_loss = torch.optim.Adam(loss_fun.parameters(), lr=args.lr)
-    train_loader = DataLoader(
-        sbf.load_Multimodal_data(x_train, y_train_z),
-        batch_size=args.batch_size, shuffle=True)
+    # The frozen model module can predate the shared training loader.
+    train_loader = training_loader(
+        sbf.load_Multimodal_data(x_train, y_train_z), args.batch_size)
     model_steps = max(1, (args.max_epoch + 1) * len(train_loader))
     loss_steps = max(1, max(0, args.max_epoch - 9) * len(train_loader))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=model_steps)

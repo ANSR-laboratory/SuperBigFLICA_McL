@@ -26,7 +26,6 @@ import sys
 import nibabel as nib
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 import run_nested_cv as common
 import sbf_utils as sbf
@@ -285,6 +284,7 @@ def run(args) -> None:
         validation_target, _ = targets.read_targets(
             validation_target_path, EXPECTED_N["validation"], expected=spec,
             require_variation=True)
+        sbf.validate_training_batches(len(train_target), args.batch_size)
         validation_target_sha = sha256(validation_target_path)
         names = spec["names"]
         multi = len(names) > 1
@@ -385,9 +385,9 @@ def run(args) -> None:
         optimizer = torch.optim.RMSprop(model.parameters(), lr=args.lr,
                                         momentum=0.9)
         generator = torch.Generator().manual_seed(args.seed + 900)
-        loader = DataLoader(sbf.load_Multimodal_data(x_train, y_train_z),
-                            batch_size=args.batch_size, shuffle=True,
-                            generator=generator)
+        loader = sbf.training_loader(
+            sbf.load_Multimodal_data(x_train, y_train_z), args.batch_size,
+            generator=generator)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=(args.epochs + 1) * len(loader))
         configuration["initialization_diagnostics"] = initialization

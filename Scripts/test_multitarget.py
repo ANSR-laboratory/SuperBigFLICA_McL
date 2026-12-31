@@ -284,6 +284,90 @@ def compare(root, ten=False):
 
 
 class MultiTargetTests(unittest.TestCase):
+    def test_training_batches(self):
+        import torch
+        from torch.utils.data import DataLoader
+        from sbf_utils import training_loader
+
+        def trace(factory, n, size, explicit):
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(13)
+                gen = torch.Generator().manual_seed(42) if explicit else None
+                loader = factory(range(n), batch_size=size, generator=gen)
+                epochs = []
+                for _ in range(4):
+                    batches = [batch.tolist() for batch in loader]
+                    self.assertEqual(len(batches), len(loader))
+                    order = [i for batch in batches for i in batch]
+                    self.assertEqual(sorted(order), list(range(n)))
+                    epochs.append((list(map(len, batches)), order,
+                                   torch.rand(3).tolist(), torch.rand(3, generator=gen).tolist()))
+                return epochs
+
+        def reference(dataset, **kwargs):
+            return DataLoader(dataset, shuffle=True, **kwargs)
+
+        for n, size, expected in [
+            (65, 32, [32, 17, 16]), (33, 32, [17, 16]), (7, 3, [3, 2, 2]),
+            (9, 4, [4, 3, 2]), (2, 32, [2]), (32, 32, [32]),
+            (64, 32, [32, 32]), (66, 32, [32, 32, 2]), (6, 2, [2, 2, 2]),
+        ]:
+            for explicit in (False, True):
+                with self.subTest(n=n, size=size, explicit=explicit):
+                    old = trace(reference, n, size, explicit)
+                    new = trace(training_loader, n, size, explicit)
+                    for before, after in zip(old, new):
+                        self.assertEqual(after[0], expected)
+                        self.assertEqual(len(before[0]), len(after[0]))
+                        self.assertEqual(before[1:], after[1:])
+
+    def test_impossible_training_batches(self):
+        from sbf_utils import training_loader
+        for n, size, message in [
+            (0, 32, "two training examples"), (1, 32, "two training examples"),
+            (8, 0, "at least 2"), (8, 1, "at least 2"), (5, 2, "split into pairs"),
+        ]:
+            with self.subTest(n=n, size=size), self.assertRaisesRegex(ValueError, message):
+                training_loader(range(n), size)
+
+    def test_batchnorm_training_updates_each_output(self):
+        import torch
+        import sbf_utils as sbf
+
+        for targets in (1, 2):
+            with self.subTest(targets=targets), torch.random.fork_rng(devices=[]):
+                torch.manual_seed(17)
+                x = [torch.randn(65, 8)]
+                y = torch.randn(65, targets)
+                dataset = sbf.load_Multimodal_data(x, y)
+                loader = sbf.training_loader(dataset, 32)
+                model = sbf.SupervisedFLICAmodel([8], 50, targets, device="cpu")
+                model.train()
+                loss = sbf.loss_SuperBigFLICA_regression(
+                    targets, 1, len(dataset), device="cpu", auto_weight=[0] * 4)
+                optimizer = torch.optim.RMSprop(model.parameters(), lr=0.01)
+                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=len(loader))
+                for batch, labels in loader:
+                    optimizer.zero_grad(set_to_none=True)
+                    before = model.weight_pred.detach().clone()
+                    recon, spatial, latent, pred, weights = model(batch)
+                    self.assertEqual(pred.shape, labels.shape)
+                    total, _, _, prediction_loss, _ = loss(
+                        recon, batch, spatial, pred, labels, weights, latent)
+                    # Isolate prediction gradients so regularization cannot mask a dead output.
+                    grad, = torch.autograd.grad(prediction_loss, weights, retain_graph=True)
+                    self.assertTrue(torch.isfinite(grad).all())
+                    self.assertTrue((grad.abs().sum(dim=0) > 0).all())
+                    total.backward()
+                    optimizer.step()
+                    scheduler.step()
+                    change = (weights.detach() - before).abs().sum(dim=0)
+                    self.assertTrue(torch.isfinite(change).all())
+                    self.assertTrue((change > 0).all())
+                self.assertEqual(model.batch_norm.num_batches_tracked.item(), 3)
+                self.assertEqual(scheduler.last_epoch, 3)
+
     def test_columns(self):
         import io
         import target_utils as t
