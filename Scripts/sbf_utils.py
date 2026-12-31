@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from joblib import Parallel, delayed
 from torch import optim
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import BatchSampler, DataLoader, Dataset, RandomSampler
 
 
 def load_nidp_csv(path):
@@ -609,6 +609,45 @@ def _coefficient_scale_guard(train, validation, test, inactive_sd_ratio=1e-3):
     return transformed[0], transformed[1], transformed[2], active, diagnostics
 
 
+def validate_training_batches(n, batch_size):
+    """Reject batch layouts that cannot train BatchNorm without dropping rows."""
+    if n < 2:
+        raise ValueError(f"BatchNorm requires at least two training examples (got {n})")
+    if batch_size < 2:
+        raise ValueError(f"Training batch size must be at least 2 (got {batch_size})")
+    if batch_size == 2 and n % 2:
+        raise ValueError(f"Odd training size {n} cannot be split into pairs. "
+                         "Use a batch size of at least 3.")
+
+
+class _SingletonTailBatchSampler(BatchSampler):
+    """Split the last full batch and singleton into two batches, in order."""
+
+    def __iter__(self):
+        batches = super().__iter__()
+        # Keep the batch count (and inherited __len__) used by LR schedulers.
+        for _ in range(len(self) - 2):
+            yield next(batches)
+        last_full = next(batches)
+        split = (self.batch_size + 2) // 2
+        yield last_full[:split]
+        yield last_full[split:] + next(batches)
+
+
+def training_loader(dataset, batch_size, *, generator=None):
+    """Shuffle once per epoch and rebalance only a final one-example batch."""
+    n = len(dataset)
+    validate_training_batches(n, batch_size)
+    if n % batch_size != 1:
+        return DataLoader(dataset, batch_size=batch_size, shuffle=True, generator=generator)
+
+    # Match shuffle=True: both the loader base seed and the permutation use
+    # the supplied generator. None preserves PyTorch's default RNG behavior.
+    sampler = RandomSampler(dataset, generator=generator)
+    batches = _SingletonTailBatchSampler(sampler, batch_size, drop_last=False)
+    return DataLoader(dataset, batch_sampler=batches, generator=generator)
+
+
 class load_Multimodal_data(Dataset):
     def __init__(self, X, y=None, transform=None):
         self.X = X
@@ -645,6 +684,7 @@ def SupervisedFLICA(x_train, y_train, nlat, x_test, y_test, Data_test,
                     inactive_sd_ratio=1e-3,
                     projection_max_iter=5000,
                     projection_tol=1e-5):
+    validate_training_batches(len(x_train[0]), batch_size)
     output_path = Path(output_dir)
     y_train = _as_2d_targets(y_train).astype(np.float32)
     y_test = _as_2d_targets(y_test).astype(np.float32)
@@ -753,8 +793,7 @@ def SupervisedFLICA(x_train, y_train, nlat, x_test, y_test, Data_test,
     print("Normalization done.")
 
     set_random_seeds(random_seed)
-    train_loader = DataLoader(load_Multimodal_data(x_train, y_train_z),
-                              batch_size=batch_size, shuffle=True)
+    train_loader = training_loader(load_Multimodal_data(x_train, y_train_z), batch_size)
     val_loader = DataLoader(load_Multimodal_data(x_test, y_test_z),
                             batch_size=batch_size, shuffle=False)
 

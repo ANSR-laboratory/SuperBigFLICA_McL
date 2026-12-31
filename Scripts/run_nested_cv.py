@@ -17,7 +17,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 import run_loss_ablation as base
 import sbf_utils as sbf
@@ -174,6 +173,7 @@ def build_model(x, y_z, seed, dropout, device):
 
 
 def fit_history(x_train, y_train, x_eval, y_eval, seed, args, keep_final):
+    sbf.validate_training_batches(len(y_train), args.batch_size)
     y_mean = y_train.mean(axis=0)
     y_sd = y_train.std(axis=0)
     y_sd[y_sd == 0] = 1.0
@@ -187,9 +187,9 @@ def fit_history(x_train, y_train, x_eval, y_eval, seed, args, keep_final):
         auto_weight=[0, 0, 0, 0], lambdas=[1, 1, 1, 1]).to(device)
     optimizer = torch.optim.RMSprop(model.parameters(), lr=args.lr, momentum=0.9)
     generator = torch.Generator().manual_seed(seed + 900)
-    loader = DataLoader(
-        sbf.load_Multimodal_data(x_train, y_train_z),
-        batch_size=args.batch_size, shuffle=True, generator=generator)
+    loader = sbf.training_loader(
+        sbf.load_Multimodal_data(x_train, y_train_z), args.batch_size,
+        generator=generator)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=(args.epochs + 1) * len(loader))
 
