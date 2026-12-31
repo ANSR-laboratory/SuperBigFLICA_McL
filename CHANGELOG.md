@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## v2.1.1 — December 2026 (current)
 
 - When a shuffled training epoch would end with one example, split the last two batches evenly so BatchNorm can train on every example. This preserves sample order and the number of optimizer steps.
 
-## v2.1 — December 2026 (current)
+## v2.1 — December 2026
 
 - Select ordered target columns and names. Column 0 remains the default, with a warning for unused columns. Reject constant selected targets in either split before dictionary learning.
 - Train one output per selected column. Record separate metrics, weights, predictions, loading correlations and epoch checks.

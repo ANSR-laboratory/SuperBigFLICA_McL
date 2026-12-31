@@ -1,5 +1,5 @@
 {
-  "source_version": "Unreleased (based on v2.1)",
+  "source_version": "v2.1.1",
   "copied_source_hashes": {
     "sbf_utils.py": "8f977fcadd4548555e7d71663f34d768a1c3ae2aef372d2f9e91181c8bb77b9f",
     "run_end_to_end.py": "fa225f7267687fab65a317bce3c830901b87c6d162fbbf5e449b36cff79acb87",
